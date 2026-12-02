@@ -4,6 +4,8 @@ DIR=${KINDLE_DASHBOARD_DIR:-/mnt/us/extensions/kindle-dashboard}
 KINDLE_DASHBOARD_DIR=$DIR
 KINDLE_WIFI_EVENT_LOG=${KINDLE_WIFI_EVENT_LOG:-$DIR/wifi-events.log}
 export KINDLE_WIFI_EVENT_LOG
+KINDLE_WIFI_DROP_LOG=${KINDLE_WIFI_DROP_LOG:-$DIR/wifi-drop-snapshot.log}
+export KINDLE_WIFI_DROP_LOG
 TMP_DIR=${KINDLE_PARTIAL_STATE:-/tmp/kindle-landscape-partial}
 mkdir -p "$TMP_DIR" || exit 1
 . "$DIR/landscape-ui.sh" || exit 1
@@ -259,63 +261,69 @@ apply_page_request() {
 while :; do
   url=$(/bin/sh "$DIR/server-settings.sh" --get) || url=
   if [ -n "$url" ]; then
+    wifi_online=1
     if [ "${KINDLE_WIFI_WATCHDOG:-1}" != 0 ]; then
       # Keep the device awake and bring the radio back before touching curl.
       network_keep_awake
-      network_ensure_online
+      network_ensure_online || wifi_online=0
     fi
-    apply_page_request
-    now=$(date +%s)
-    if [ "$page" = news_detail ]; then
-      if [ $((now - article_activity)) -ge "$article_timeout" ]; then
-        return_home
-      fi
-    elif [ -z "$displayed_day" ]; then
-      show_full || echo 'Full display failed; retrying.' >&2
-    elif [ "$request_handled" -eq 0 ] || [ "$now" -ge "$next_refresh" ]; then
-      if [ "$page" = home ] || [ "$page" = calendar ]; then
-        show_patch clock "$clock_x" "$clock_y"
-        rc=$?
-        if [ "$rc" -eq 2 ]; then
-          show_full || echo 'Date change redraw failed; retrying.' >&2
-        elif [ "$rc" -ne 0 ]; then
-          echo 'Clock update failed; retaining previous display.' >&2
-        else
-          full_done=0
-          if [ "$current_hour" != "$displayed_hour" ]; then
-            show_patch weather "$weather_x" "$weather_y"
-            rc=$?
-            if [ "$rc" -eq 0 ]; then displayed_hour=$current_hour
-            elif [ "$rc" -eq 2 ]; then
-              show_full || echo 'Date change redraw failed.' >&2
-              full_done=1
-            else echo 'Weather update failed; retrying next minute.' >&2; fi
-          fi
-          if [ "$full_done" -eq 0 ] && [ "$page" = home ] && [ -n "$usage_revision" ] && [ "$usage_revision" != "$displayed_revision" ]; then
-            show_patch news "$news_x" "$news_y"
-            rc=$?
-            if [ "$rc" -eq 0 ]; then displayed_revision=$usage_revision
-            elif [ "$rc" -eq 2 ]; then show_full || echo 'Date change redraw failed.' >&2
-            else echo 'News update failed; retrying next minute.' >&2; fi
-          fi
+    if [ "$wifi_online" -eq 0 ]; then
+      page_requested=0
+      rm -f "$page_request"
+    else
+      apply_page_request
+      now=$(date +%s)
+      if [ "$page" = news_detail ]; then
+        if [ $((now - article_activity)) -ge "$article_timeout" ]; then
+          return_home
         fi
-      else
-        now=$(date +%s)
-        if [ $((now - last_full)) -ge 300 ]; then
-          show_full || echo 'Page refresh failed; retaining previous display.' >&2
-        else
-          show_header_patch
+      elif [ -z "$displayed_day" ]; then
+        show_full || echo 'Full display failed; retrying.' >&2
+      elif [ "$request_handled" -eq 0 ] || [ "$now" -ge "$next_refresh" ]; then
+        if [ "$page" = home ] || [ "$page" = calendar ]; then
+          show_patch clock "$clock_x" "$clock_y"
           rc=$?
           if [ "$rc" -eq 2 ]; then
             show_full || echo 'Date change redraw failed; retrying.' >&2
           elif [ "$rc" -ne 0 ]; then
-            echo 'Page header update failed; retaining previous display.' >&2
+            echo 'Clock update failed; retaining previous display.' >&2
+          else
+            full_done=0
+            if [ "$current_hour" != "$displayed_hour" ]; then
+              show_patch weather "$weather_x" "$weather_y"
+              rc=$?
+              if [ "$rc" -eq 0 ]; then displayed_hour=$current_hour
+              elif [ "$rc" -eq 2 ]; then
+                show_full || echo 'Date change redraw failed.' >&2
+                full_done=1
+              else echo 'Weather update failed; retrying next minute.' >&2; fi
+            fi
+            if [ "$full_done" -eq 0 ] && [ "$page" = home ] && [ -n "$usage_revision" ] && [ "$usage_revision" != "$displayed_revision" ]; then
+              show_patch news "$news_x" "$news_y"
+              rc=$?
+              if [ "$rc" -eq 0 ]; then displayed_revision=$usage_revision
+              elif [ "$rc" -eq 2 ]; then show_full || echo 'Date change redraw failed.' >&2
+              else echo 'News update failed; retrying next minute.' >&2; fi
+            fi
+          fi
+        else
+          now=$(date +%s)
+          if [ $((now - last_full)) -ge 300 ]; then
+            show_full || echo 'Page refresh failed; retaining previous display.' >&2
+          else
+            show_header_patch
+            rc=$?
+            if [ "$rc" -eq 2 ]; then
+              show_full || echo 'Date change redraw failed; retrying.' >&2
+            elif [ "$rc" -ne 0 ]; then
+              echo 'Page header update failed; retaining previous display.' >&2
+            fi
           fi
         fi
       fi
-    fi
-    if [ "${KINDLE_WIFI_WATCHDOG:-1}" != 0 ] && [ "$fetch_fail_streak" -ge 3 ] && [ $((fetch_fail_streak % 3)) -eq 0 ] && command -v network_force_recover >/dev/null 2>&1; then
-      network_force_recover "$fetch_fail_streak"
+      if [ "${KINDLE_WIFI_WATCHDOG:-1}" != 0 ] && [ "$fetch_fail_streak" -ge 3 ] && [ $((fetch_fail_streak % 3)) -eq 0 ] && command -v network_force_recover >/dev/null 2>&1; then
+        network_force_recover "$fetch_fail_streak"
+      fi
     fi
   else
     echo 'Invalid server address.' >&2

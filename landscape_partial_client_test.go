@@ -718,6 +718,96 @@ printf 'image' > "$image"
 	}
 }
 
+func TestLandscapePartialSkipsCurlAndForceRecoverWhenOffline(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	state := filepath.Join(root, "state")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, value string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, "network-health.sh"), `network_keep_awake() { return 0; }
+network_ensure_online() { echo ensure >> "$TEST_CALLS"; return 1; }
+network_force_recover() { echo force >> "$TEST_CALLS"; return 1; }
+`)
+	write(filepath.Join(root, "server-settings.sh"), "#!/bin/sh\necho http://example.test\n")
+	write(filepath.Join(root, "landscape-ui.sh"), "landscape_ui_start() { return 0; }\nlandscape_ui_cleanup() { exit 0; }\nlandscape_sleep() { sleep 0.05 & landscape_sleep_pid=$!; wait \"$landscape_sleep_pid\"; [ -n \"$landscape_sleep_pid\" ] && kill \"$landscape_sleep_pid\" 2>/dev/null; [ -n \"$landscape_sleep_pid\" ] && wait \"$landscape_sleep_pid\" 2>/dev/null; landscape_sleep_pid=; }\n")
+	write(filepath.Join(bin, "eips"), `#!/bin/sh
+if [ "$1" = -i ]; then printf 'xres: 758\nyres: 1024\n'; fi
+`)
+	write(filepath.Join(bin, "curl"), `#!/bin/sh
+echo curl >> "$TEST_CALLS"
+exit 22
+`)
+
+	path, err := filepath.Abs("kindle-client/dashboard-extension/landscape-partial.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	callsPath := filepath.Join(root, "calls")
+	cmd := exec.Command("sh", path)
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+":"+os.Getenv("PATH"),
+		"KINDLE_DASHBOARD_DIR="+root,
+		"KINDLE_PARTIAL_STATE="+state,
+		"KINDLE_PAGE_SWIPE=0",
+		"TEST_CALLS="+callsPath,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Count(string(mustReadFileOrEmpty(callsPath)), "ensure") >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	reqPath := filepath.Join(state, "page-request")
+	if err := os.WriteFile(reqPath, []byte("next\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Process.Signal(syscall.SIGUSR1)
+
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		calls := string(mustReadFileOrEmpty(callsPath))
+		_, statErr := os.Stat(reqPath)
+		if strings.Count(calls, "ensure") >= 3 && os.IsNotExist(statErr) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	_, _ = cmd.Process.Wait()
+
+	calls := string(mustReadFileOrEmpty(callsPath))
+	if strings.Count(calls, "ensure") < 3 {
+		t.Fatalf("expected >= 3 ensure calls, got:\n%s\nstderr:\n%s", calls, stderr.String())
+	}
+	if strings.Contains(calls, "curl") {
+		t.Fatalf("expected curl to be skipped while offline, got:\n%s", calls)
+	}
+	if strings.Contains(calls, "force") {
+		t.Fatalf("expected network_force_recover to be skipped while offline, got:\n%s", calls)
+	}
+	if _, err := os.Stat(reqPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale page-request to be cleared while offline, stat err=%v", err)
+	}
+}
+
 func mustReadFileOrEmpty(path string) []byte {
 	b, _ := os.ReadFile(path)
 	return b

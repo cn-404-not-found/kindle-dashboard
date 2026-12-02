@@ -252,3 +252,131 @@ echo "auto:$1" >> "$WIFI_CALLS"
 		t.Fatalf("trimmed log lost latest event: %q", lines[len(lines)-1])
 	}
 }
+
+func TestNetworkEnsureOnlineUsesCmConnectAndSkipsReassocWhenHandshaking(t *testing.T) {
+	s := newNetworkStubs(t, "1", "DISCONNECTED")
+	netDir := filepath.Join(s.dir, "net")
+	if err := os.MkdirAll(netDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(netDir, "ssid"), []byte("AX1800\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lipcSet := `#!/bin/sh
+echo "$2 $3" >> "$WIFI_CALLS"
+if [ "$2" = wirelessEnable ]; then echo "$3" > "$WIFI_STATE/radio"; fi
+if [ "$2" = cmConnect ] && [ "$3" = AX1800 ]; then
+  echo 4WAY_HANDSHAKE > "$WIFI_STATE/wpa"
+fi
+`
+	if err := os.WriteFile(filepath.Join(s.dir, "lipc-set-prop"), []byte(lipcSet), 0755); err != nil {
+		t.Fatal(err)
+	}
+	wpaCLI := `#!/bin/sh
+case "$*" in
+  *enable_network*|*reconnect*|*reassociate*)
+    echo "reassociate" >> "$WIFI_CALLS"
+    ;;
+  *list_networks*)
+    echo '0	AX1800	any	[CURRENT]'
+    ;;
+  *)
+    cur=$(cat "$WIFI_STATE/wpa")
+    echo "wpa_state=$cur"
+    if [ "$cur" = 4WAY_HANDSHAKE ]; then
+      echo COMPLETED > "$WIFI_STATE/wpa"
+    fi
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(s.dir, "wpa_cli"), []byte(wpaCLI), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := s.run(t, "network_ensure_online", "KINDLE_NET_CONFIG_DIR="+netDir)
+	if err != nil {
+		t.Fatalf("cmConnect recovery failed: %v (%s)", err, out)
+	}
+	calls := s.callLog(t)
+	if !strings.Contains(calls, "cmConnect AX1800") {
+		t.Fatalf("expected cmConnect AX1800 in calls: %q", calls)
+	}
+	if strings.Contains(calls, "reassociate") {
+		t.Fatalf("should not force reassociate while already handshaking: %q", calls)
+	}
+	if strings.Contains(calls, "wirelessEnable 0") {
+		t.Fatalf("radio toggled although cmConnect succeeded: %q", calls)
+	}
+}
+
+func TestNetworkEnsureOnlineRadioCooldownAndDropSnapshot(t *testing.T) {
+	s := newNetworkStubs(t, "0", "DISCONNECTED")
+	wpaCLI := `#!/bin/sh
+case "$*" in
+  *reassociate*)
+    echo reassociate >> "$WIFI_CALLS"
+    ;;
+  *list_networks*)
+    echo '0	AX1800	any	'
+    ;;
+  *)
+    echo "wpa_state=$(cat "$WIFI_STATE/wpa")"
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(s.dir, "wpa_cli"), []byte(wpaCLI), 0755); err != nil {
+		t.Fatal(err)
+	}
+	eventLog := filepath.Join(s.dir, "wifi-events.log")
+	dropLog := filepath.Join(s.dir, "wifi-drop-snapshot.log")
+	script := `
+network_ensure_online
+echo "step1=$?" >> "$WIFI_CALLS"
+network_ensure_online
+echo "step2=$?" >> "$WIFI_CALLS"
+echo 1 > "$WIFI_STATE/radio"
+echo COMPLETED > "$WIFI_STATE/wpa"
+network_ensure_online
+echo "step3=$?" >> "$WIFI_CALLS"
+echo DISCONNECTED > "$WIFI_STATE/wpa"
+network_ensure_online
+echo "step4=$?" >> "$WIFI_CALLS"
+`
+	out, err := s.run(t, script,
+		"KINDLE_WIFI_CYCLE_COOLDOWN_SECONDS=300",
+		"KINDLE_WIFI_EVENT_LOG="+eventLog,
+		"KINDLE_WIFI_DROP_LOG="+dropLog,
+	)
+	if err == nil {
+		t.Fatalf("expected step4 failure to leave exit code 1, got nil (%s)", out)
+	}
+	calls := s.callLog(t)
+	for _, want := range []string{"step1=1", "step2=1", "step3=0", "step4=1"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("missing %q in call log:\n%s", want, calls)
+		}
+	}
+	if got := strings.Count(calls, "wirelessEnable 0"); got != 2 {
+		t.Fatalf("expected 2 radio toggles (step1 and step4 after healthy reset), got %d:\n%s", got, calls)
+	}
+	eventsRaw, err := os.ReadFile(eventLog)
+	if err != nil {
+		t.Fatalf("read event log: %v", err)
+	}
+	if !strings.Contains(string(eventsRaw), "radio toggle cooling down (streak=1)") {
+		t.Fatalf("expected cooldown log entry in:\n%s", string(eventsRaw))
+	}
+	dropRaw, err := os.ReadFile(dropLog)
+	if err != nil {
+		t.Fatalf("read drop log: %v", err)
+	}
+	dropText := string(dropRaw)
+	if got := strings.Count(dropText, "DROP SNAPSHOT: offline"); got != 2 {
+		t.Fatalf("expected 2 drop snapshots (one per outage), got %d:\n%s", got, dropText)
+	}
+	for _, want := range []string{"summary:", "--- wpa_cli status ---", "--- ifconfig wlan0 ---"} {
+		if !strings.Contains(dropText, want) {
+			t.Fatalf("missing %q in drop snapshot log:\n%s", want, dropText)
+		}
+	}
+}
