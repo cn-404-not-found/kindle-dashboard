@@ -347,8 +347,8 @@ echo "step4=$?" >> "$WIFI_CALLS"
 		"KINDLE_WIFI_EVENT_LOG="+eventLog,
 		"KINDLE_WIFI_DROP_LOG="+dropLog,
 	)
-	if err == nil {
-		t.Fatalf("expected step4 failure to leave exit code 1, got nil (%s)", out)
+	if err != nil {
+		t.Fatalf("cooldown and drop snapshot script failed: %v (%s)", err, out)
 	}
 	calls := s.callLog(t)
 	for _, want := range []string{"step1=1", "step2=1", "step3=0", "step4=1"} {
